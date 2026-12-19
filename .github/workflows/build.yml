@@ -1,0 +1,435 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Buat project
+        run: |
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'DEX_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "DexLauncher"
+          include ':app'
+          DEX_EOF
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'DEX_EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          DEX_EOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'DEX_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          DEX_EOF
+          mkdir -p $(dirname app/build.gradle)
+          cat > app/build.gradle <<'DEX_EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.vizko.dexlauncher'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.vizko.dexlauncher'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          DEX_EOF
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'DEX_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+              </queries>
+              <application
+                  android:label="DeX Launcher"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:screenOrientation="sensorLandscape"
+                      android:resizeableActivity="true"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.HOME" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          DEX_EOF
+          mkdir -p $(dirname app/src/main/res/values/themes.xml)
+          cat > app/src/main/res/values/themes.xml <<'DEX_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowShowWallpaper">true</item>
+                  <item name="android:windowBackground">@android:color/transparent</item>
+                  <item name="android:statusBarColor">@android:color/transparent</item>
+                  <item name="android:navigationBarColor">@android:color/transparent</item>
+              </style>
+          </resources>
+          DEX_EOF
+          mkdir -p $(dirname app/src/main/java/com/vizko/dexlauncher/MainActivity.kt)
+          cat > app/src/main/java/com/vizko/dexlauncher/MainActivity.kt <<'DEX_EOF'
+          package com.vizko.dexlauncher
+
+          import android.app.Activity
+          import android.app.ActivityOptions
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Color
+          import android.graphics.Rect
+          import android.graphics.Typeface
+          import android.graphics.drawable.Drawable
+          import android.graphics.drawable.GradientDrawable
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.text.Editable
+          import android.text.TextUtils
+          import android.text.TextWatcher
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.GridLayout
+          import android.widget.GridView
+          import android.widget.ImageView
+          import android.widget.LinearLayout
+          import android.widget.TextClock
+          import android.widget.TextView
+
+          data class AppInfo(val label: String, val pkg: String, val icon: Drawable)
+
+          class MainActivity : Activity() {
+
+              private lateinit var root: FrameLayout
+              private lateinit var desktopGrid: GridLayout
+              private lateinit var tray: LinearLayout
+              private lateinit var drawer: LinearLayout
+              private lateinit var search: EditText
+              private lateinit var drawerGrid: GridView
+              private lateinit var floatToggle: TextView
+              private lateinit var battery: TextView
+              private val adapter = DrawerAdapter()
+
+              private var apps: List<AppInfo> = emptyList()
+              private val running = LinkedHashMap<String, AppInfo>()
+              private var cascade = 0
+
+              private val prefs by lazy { getSharedPreferences("dex", Context.MODE_PRIVATE) }
+
+              private val batteryReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context?, i: Intent?) {
+                      val lvl = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                      val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                      if (lvl >= 0) battery.text = "${lvl * 100 / scale}%"
+                  }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+                  setColor(color); cornerRadius = dp(radius).toFloat()
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  root = FrameLayout(this)
+                  setContentView(root)
+
+                  // Desktop icons (kolom turun ke bawah, seperti desktop)
+                  desktopGrid = GridLayout(this).apply {
+                      orientation = GridLayout.VERTICAL
+                      rowCount = 4
+                  }
+                  root.addView(desktopGrid, FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; setMargins(dp(24), dp(32), 0, 0) })
+
+                  // Jam besar + tanggal di kanan atas
+                  val clockBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+                  clockBox.addView(TextClock(this).apply {
+                      format24Hour = "HH:mm"; format12Hour = "HH:mm"
+                      textSize = 64f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
+                      setShadowLayer(8f, 0f, 2f, Color.argb(120, 0, 0, 0))
+                  })
+                  clockBox.addView(TextClock(this).apply {
+                      format24Hour = "EEE, MMM d"; format12Hour = "EEE, MMM d"
+                      textSize = 18f; setTextColor(Color.WHITE)
+                      setShadowLayer(8f, 0f, 2f, Color.argb(120, 0, 0, 0))
+                  })
+                  root.addView(clockBox, FrameLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  ).apply { gravity = Gravity.TOP or Gravity.END; setMargins(0, dp(24), dp(32), 0) })
+
+                  buildDrawer()
+                  buildTaskbar()
+              }
+
+              private fun buildTaskbar() {
+                  val bar = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER_VERTICAL
+                      background = rounded(Color.argb(200, 28, 28, 30), 28)
+                      setPadding(dp(12), 0, dp(20), 0)
+                  }
+                  val start = TextView(this).apply {
+                      text = "⊞"; textSize = 24f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                      background = rounded(Color.argb(90, 255, 255, 255), 22)
+                      setOnClickListener { toggleDrawer() }
+                  }
+                  bar.addView(start, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+                  tray = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                  bar.addView(tray, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { leftMargin = dp(12) })
+
+                  floatToggle = TextView(this).apply {
+                      textSize = 12f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                      setPadding(dp(12), dp(6), dp(12), dp(6))
+                      setOnClickListener {
+                          prefs.edit().putBoolean("float", !isFloating()).apply(); updateFloatLabel()
+                      }
+                  }
+                  updateFloatLabel()
+                  bar.addView(floatToggle, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(12) })
+
+                  battery = TextView(this).apply { textSize = 13f; setTextColor(Color.WHITE) }
+                  bar.addView(battery, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(14) })
+
+                  bar.addView(TextClock(this).apply {
+                      format24Hour = "HH:mm"; format12Hour = "HH:mm"
+                      textSize = 15f; setTypeface(typeface, Typeface.BOLD); setTextColor(Color.WHITE)
+                  })
+
+                  root.addView(bar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)).apply {
+                      gravity = Gravity.BOTTOM; setMargins(dp(16), 0, dp(16), dp(12))
+                  })
+              }
+
+              private fun buildDrawer() {
+                  drawer = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      background = rounded(Color.argb(235, 30, 30, 32), 28)
+                      setPadding(dp(20), dp(20), dp(20), dp(12))
+                      visibility = View.GONE
+                  }
+                  search = EditText(this).apply {
+                      hint = "Cari aplikasi"; setHintTextColor(Color.GRAY); setTextColor(Color.WHITE)
+                      textSize = 15f; setSingleLine(true)
+                      background = rounded(Color.argb(70, 255, 255, 255), 22)
+                      setPadding(dp(18), dp(10), dp(18), dp(10))
+                      addTextChangedListener(object : TextWatcher {
+                          override fun afterTextChanged(s: Editable?) { applyFilter() }
+                          override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                          override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                      })
+                  }
+                  drawer.addView(search, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                  drawerGrid = GridView(this).apply {
+                      numColumns = 6; verticalSpacing = dp(4); this.adapter = this@MainActivity.adapter
+                      selector = rounded(Color.TRANSPARENT, 0)
+                  }
+                  drawer.addView(drawerGrid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(12) })
+                  root.addView(drawer, FrameLayout.LayoutParams(dp(640), dp(400)).apply {
+                      gravity = Gravity.BOTTOM or Gravity.START; setMargins(dp(16), 0, 0, dp(80))
+                  })
+              }
+
+              private fun isFloating() = prefs.getBoolean("float", true)
+
+              private fun updateFloatLabel() {
+                  floatToggle.text = if (isFloating()) "Jendela: Floating" else "Jendela: Penuh"
+                  floatToggle.background = rounded(if (isFloating()) Color.argb(160, 52, 120, 246) else Color.argb(90, 255, 255, 255), 16)
+              }
+
+              private fun loadApps() {
+                  val i = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val pm = packageManager
+                  apps = pm.queryIntentActivities(i, 0)
+                      .map { AppInfo(it.loadLabel(pm).toString(), it.activityInfo.packageName, it.loadIcon(pm)) }
+                      .filter { it.pkg != packageName }
+                      .distinctBy { it.pkg }
+                      .sortedBy { it.label.lowercase() }
+                  applyFilter()
+                  refreshDesktop()
+              }
+
+              private fun applyFilter() {
+                  val q = search.text.toString().trim().lowercase()
+                  adapter.items = if (q.isEmpty()) apps else apps.filter { it.label.lowercase().contains(q) }
+                  adapter.notifyDataSetChanged()
+              }
+
+              private fun pins(): MutableSet<String> = prefs.getStringSet("pins", emptySet())!!.toMutableSet()
+
+              private fun togglePin(app: AppInfo) {
+                  val p = pins()
+                  if (!p.remove(app.pkg)) p.add(app.pkg)
+                  prefs.edit().putStringSet("pins", p).apply()
+                  refreshDesktop()
+              }
+
+              private fun refreshDesktop() {
+                  desktopGrid.removeAllViews()
+                  val p = pins()
+                  val shown = if (p.isEmpty()) apps.take(8) else apps.filter { it.pkg in p }
+                  for (a in shown) {
+                      val t = tile(a, 52, true)
+                      t.setOnClickListener { launch(a) }
+                      t.setOnLongClickListener { togglePin(a); true }
+                      desktopGrid.addView(t, GridLayout.LayoutParams().apply { width = dp(96); height = dp(100) })
+                  }
+              }
+
+              private fun refreshTray() {
+                  tray.removeAllViews()
+                  for (a in running.values) {
+                      val t = tile(a, 34, false)
+                      t.setOnClickListener { launch(a) }
+                      t.setOnLongClickListener { running.remove(a.pkg); refreshTray(); true }
+                      t.background = rounded(Color.argb(60, 255, 255, 255), 16)
+                      tray.addView(t, LinearLayout.LayoutParams(dp(48), dp(48)).apply { rightMargin = dp(6) })
+                  }
+              }
+
+              private fun tile(app: AppInfo, size: Int, label: Boolean): LinearLayout {
+                  val t = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+                      setPadding(dp(4), dp(4), dp(4), dp(4))
+                  }
+                  t.addView(ImageView(this).apply { setImageDrawable(app.icon) }, LinearLayout.LayoutParams(dp(size), dp(size)))
+                  if (label) {
+                      t.addView(TextView(this).apply {
+                          text = app.label; setTextColor(Color.WHITE); textSize = 11f
+                          maxLines = 1; ellipsize = TextUtils.TruncateAt.END; gravity = Gravity.CENTER
+                          setShadowLayer(4f, 0f, 1f, Color.BLACK)
+                      }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) })
+                  }
+                  return t
+              }
+
+              private fun launch(app: AppInfo) {
+                  val intent = packageManager.getLaunchIntentForPackage(app.pkg) ?: return
+                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  val opts = ActivityOptions.makeBasic()
+                  if (isFloating()) {
+                      val dm = resources.displayMetrics
+                      val w = (dm.widthPixels * 0.6).toInt()
+                      val h = (dm.heightPixels * 0.7).toInt()
+                      val off = dp(36) * (cascade % 6); cascade++
+                      val l = dp(90) + off; val t = dp(30) + off
+                      opts.setLaunchBounds(Rect(l, t, l + w, t + h))
+                      try {
+                          // 5 = WINDOWING_MODE_FREEFORM (API tersembunyi, dicoba saja)
+                          ActivityOptions::class.java
+                              .getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
+                              .invoke(opts, 5)
+                      } catch (_: Throwable) {}
+                  }
+                  try {
+                      startActivity(intent, opts.toBundle())
+                      running[app.pkg] = app
+                      refreshTray()
+                  } catch (_: Throwable) {}
+                  closeDrawer()
+              }
+
+              private fun toggleDrawer() {
+                  if (drawer.visibility == View.VISIBLE) closeDrawer() else {
+                      drawer.visibility = View.VISIBLE
+                  }
+              }
+
+              private fun closeDrawer() {
+                  drawer.visibility = View.GONE
+                  search.setText("")
+              }
+
+              override fun onNewIntent(intent: Intent?) {
+                  super.onNewIntent(intent)
+                  closeDrawer()
+              }
+
+              override fun onBackPressed() {
+                  if (drawer.visibility == View.VISIBLE) closeDrawer()
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  val f = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(batteryReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+                  else registerReceiver(batteryReceiver, f)
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  try { unregisterReceiver(batteryReceiver) } catch (_: Throwable) {}
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  loadApps()
+              }
+
+              private inner class DrawerAdapter : BaseAdapter() {
+                  var items: List<AppInfo> = emptyList()
+                  override fun getCount() = items.size
+                  override fun getItem(p: Int) = items[p]
+                  override fun getItemId(p: Int) = p.toLong()
+                  override fun getView(p: Int, v: View?, parent: ViewGroup?): View {
+                      val a = items[p]
+                      val t = tile(a, 44, true)
+                      t.setOnClickListener { launch(a) }
+                      t.setOnLongClickListener { togglePin(a); true }
+                      return t
+                  }
+              }
+          }
+          DEX_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DexLauncher-APK
+          path: app/build/outputs/apk/debug/*.apk
